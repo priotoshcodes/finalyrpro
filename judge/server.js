@@ -54,8 +54,29 @@ const LANGUAGES = {
       `g++ /tmp/${file} -O2 -pipe -s -o /tmp/${bin} && /tmp/${bin}`,
     ],
   },
+  java: {
+    ext: "java",
+    image: "judge-sandbox:latest",
+    command: (file, bin) => [
+      "timeout", "10s", "sh", "-c",
+      `cd /tmp && javac ${file} && java -cp /tmp ${bin}`,
+    ],
+  },
+  kotlin: {
+    ext: "kt",
+    image: "judge-sandbox:latest",
+    memory: "512m",          // ← add this
+    command: (file, bin) => [
+      "timeout", "15s", "sh", "-c",
+      `kotlinc /tmp/${file} -include-runtime -d /tmp/${bin}.jar 2>/dev/null && java -jar /tmp/${bin}.jar`,
+    ],
+  },
+  swift: {
+    ext: "swift",
+    image: "judge-sandbox:latest",
+    command: (file, _bin) => ["timeout", "10s", "swift", `/tmp/${file}`],
+  },
 };
-
 // ─────────────────────────────────────────────
 // Spawn helper
 // ─────────────────────────────────────────────
@@ -112,7 +133,11 @@ function runProcess(command, args, stdin = "") {
 // ─────────────────────────────────────────────
 // Container helpers
 // ─────────────────────────────────────────────
-
+// In server.js, add this helper
+function javaFilename(code, fallbackUUID) {
+  const match = code.match(/public\s+class\s+(\w+)/);
+  return match ? `${match[1]}.java` : `${fallbackUUID}.java`;
+}
 async function containerExists(name) {
   const r = await runProcess("docker", [
     "ps", "-a", "--filter", `name=^${name}$`, "--format", "{{.Names}}",
@@ -122,17 +147,20 @@ async function containerExists(name) {
 
 async function startContainer(name, language) {
   const lang = LANGUAGES[language];
+  const memory = lang.memory || "256m";
+  
   await runProcess("docker", [
     "run", "-d", "--init", "--name", name,
     "--network", "none",
-    "--memory", "256m",
-    "--memory-swap", "256m",
+    "--memory", memory,
+    "--memory-swap",  memory, 
     "--memory-swappiness", "0",
     "--oom-kill-disable=false",
     "--cpus", "1",
     "--pids-limit", "64",
     "--read-only",
     "--tmpfs", "/tmp:rw,exec,nosuid,size=64m",
+    "--tmpfs", "/home/sandbox/.cache:rw,nosuid,size=32m",  // ← add this
     "--cap-drop", "ALL",
     "--security-opt", "no-new-privileges",
     "--user", "1000:1000",
@@ -218,8 +246,15 @@ class ContainerPool {
 
     await previous;
 
-    const filename = `${crypto.randomUUID()}.${lang.ext}`;
-    const binary = crypto.randomUUID();
+    const uuid = crypto.randomUUID();
+const filename = this.language === "java"
+  ? javaFilename(code, uuid)
+  : `${uuid}.${lang.ext}`;
+
+   const binary = this.language === "java"
+  ? filename.replace(".java", "")
+  : crypto.randomUUID();
+
     let result;
 
     try {
@@ -273,12 +308,19 @@ class ContainerPool {
       await copyCode(slot.name, filename, code);
 
       // ── For compiled languages: compile once, then run N times ───────────
-      const isCompiled = this.language === "c" || this.language === "cpp";
+      const isCompiled = ["c", "cpp", "java", "kotlin"].includes(this.language);
 
       if (isCompiled) {
-        const compileCmd = this.language === "c"
-          ? `gcc /tmp/${filename} -O2 -pipe -s -o /tmp/${binary} -lm`
-          : `g++ /tmp/${filename} -O2 -pipe -s -o /tmp/${binary}`;
+        let compileCmd;
+if (this.language === "c") {
+  compileCmd = `gcc /tmp/${filename} -O2 -pipe -s -o /tmp/${binary} -lm`;
+} else if (this.language === "cpp") {
+  compileCmd = `g++ /tmp/${filename} -O2 -pipe -s -o /tmp/${binary}`;
+} else if (this.language === "java") {
+  compileCmd = `javac /tmp/${filename}`;
+} else if (this.language === "kotlin") {
+  compileCmd = `kotlinc /tmp/${filename} -include-runtime -d /tmp/${binary}.jar 2>/dev/null`;
+}
 
         const compileResult = await runProcess(
           "docker",
@@ -312,9 +354,12 @@ class ContainerPool {
         const stdin = tc.input ?? "";
         const expected = normalizeOutput(tc.output ?? "");
 
-        const runCmd = isCompiled
-          ? ["exec", "-i", slot.name, "timeout", "5s", `/tmp/${binary}`]
-          : ["exec", "-i", slot.name, ...lang.command(filename, binary)];
+        const runCmd = (() => {
+  if (!isCompiled) return ["exec", "-i", slot.name, ...lang.command(filename, binary)];
+  if (this.language === "java")   return ["exec", "-i", slot.name, "timeout", "10s", "java", "-cp", "/tmp", binary];
+  if (this.language === "kotlin") return ["exec", "-i", slot.name, "timeout", "15s", "java", "-jar", `/tmp/${binary}.jar`];
+  return ["exec", "-i", slot.name, "timeout", "5s", `/tmp/${binary}`];
+})();
 
         const t0 = Date.now();
         const runResult = await runProcess("docker", runCmd, stdin);
